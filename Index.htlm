@@ -1,0 +1,396 @@
+import React, { useEffect, useState } from "react";
+
+// Single-file React component for Pharmashield
+// - Uses Tailwind CSS classes for styling (assumes Tailwind is available in the host project)
+// - Stores prescriptions in localStorage for doctor history
+// - Generates QR codes (using `qrcode` package's toDataURL)
+// - Shares prescription link via WhatsApp (opens WhatsApp with a message containing the prescription link)
+// - Pharmacist & Patient can open prescription by entering ID or scanning QR (QR encodes a readable URL)
+// - Patient can create local reminders (browser notification & optional SMS link to open device messaging app)
+
+// Note: To run this file you need a React app with these dependencies installed:
+// npm install qrcode
+
+import QRCode from "qrcode";
+
+function uid() {
+  return Math.random().toString(36).slice(2, 9);
+}
+
+const STORAGE_KEY = "pharmashield_prescriptions_v1";
+
+export default function PharmashieldApp() {
+  const [panel, setPanel] = useState("home"); // 'home' | 'doctor' | 'pharmacist' | 'patient' | 'view'
+  const [prescriptions, setPrescriptions] = useState({});
+  const [doctorForm, setDoctorForm] = useState(initialDoctorForm());
+  const [viewPrescriptionId, setViewPrescriptionId] = useState("");
+  const [currentView, setCurrentView] = useState(null);
+  const [qrDataUrl, setQrDataUrl] = useState(null);
+
+  useEffect(() => {
+    const raw = localStorage.getItem(STORAGE_KEY) || "{}";
+    try {
+      setPrescriptions(JSON.parse(raw));
+    } catch (e) {
+      setPrescriptions({});
+    }
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(prescriptions));
+  }, [prescriptions]);
+
+  useEffect(() => {
+    // If the URL contains ?view=ID we open it automatically (useful for QR scanning)
+    const params = new URLSearchParams(window.location.search);
+    const viewId = params.get("view");
+    if (viewId) {
+      setPanel("view");
+      setViewPrescriptionId(viewId);
+      setCurrentView(prescriptions[viewId] ?? null);
+    }
+  }, [prescriptions]);
+
+  async function generateQrForPrescription(id) {
+    const url = `${window.location.origin}${window.location.pathname}?view=${id}`;
+    try {
+      const dataUrl = await QRCode.toDataURL(url, { margin: 1, scale: 6 });
+      setQrDataUrl(dataUrl);
+      return dataUrl;
+    } catch (err) {
+      console.error("QR gen error", err);
+      setQrDataUrl(null);
+      return null;
+    }
+  }
+
+  function savePrescription(pres) {
+    const id = pres.id || uid();
+    const next = { ...prescriptions, [id]: { ...pres, id, createdAt: new Date().toISOString() } };
+    setPrescriptions(next);
+    return id;
+  }
+
+  function handleCreatePrescription(e) {
+    e.preventDefault();
+    // basic validation
+    if (!doctorForm.patientName || !doctorForm.patientPhone || !doctorForm.doctorName) {
+      alert("Please fill patient name, patient phone and doctor name (phone must include country code e.g. +91)");
+      return;
+    }
+    const newPres = { ...doctorForm };
+    const id = savePrescription(newPres);
+    generateQrForPrescription(id);
+    setDoctorForm(initialDoctorForm());
+    setPanel("doctor");
+    // keep history view available
+  }
+
+  function handleSendWhatsApp() {
+    if (!viewPrescriptionId) return;
+    const pres = prescriptions[viewPrescriptionId];
+    if (!pres) {
+      alert("Prescription not found");
+      return;
+    }
+    // WhatsApp message will include the link to the prescription which the QR also encodes.
+    // Note: Programmatically attaching an image to WhatsApp via a web-only link is not possible
+    // without a server. So we include the view link (same link embedded in QR) in the message.
+
+    const url = `${window.location.origin}${window.location.pathname}?view=${pres.id}`;
+    // sanitize phone (WhatsApp prefers numbers without + or leading zeros for wa.me, but api works with +)
+    let phone = pres.patientPhone.replace(/\s+/g, "");
+    // If phone does not start with +, we assume user entered country code already. If not, user must edit.
+    const message = `Hello ${pres.patientName}, here is your digital prescription: ${url}`;
+    const encoded = encodeURIComponent(message);
+    const waUrl = `https://api.whatsapp.com/send?phone=${encodeURIComponent(phone)}&text=${encoded}`;
+    window.open(waUrl, "_blank");
+  }
+
+  function handleOpenViewById() {
+    if (!viewPrescriptionId) return;
+    const pres = prescriptions[viewPrescriptionId];
+    if (!pres) {
+      alert("Prescription not found");
+      return;
+    }
+    setCurrentView(pres);
+  }
+
+  function handleSetReminder(pres, timeStr) {
+    // timeStr is like '2025-11-16T14:00' from input type=datetime-local
+    // We cannot send SMS automatically from a static web app without a server or third-party API.
+    // Instead we create a browser notification when time comes (works while browser is open) and
+    // also offer an sms: link that opens the device messaging app prefilled.
+
+    if (!timeStr) { alert("Pick a date & time for reminder"); return; }
+    const when = new Date(timeStr).getTime();
+    const now = Date.now();
+    if (when <= now) { alert("Pick a future time"); return; }
+
+    // Save reminder in localStorage
+    const reminders = JSON.parse(localStorage.getItem("pharmashield_reminders_v1") || "[]");
+    reminders.push({ id: uid(), presId: pres.id, time: when });
+    localStorage.setItem("pharmashield_reminders_v1", JSON.stringify(reminders));
+    alert("Reminder saved locally. Keep the browser open or the notification may not fire. You can also use the SMS button to open your phone's messaging app and schedule it there.");
+
+    // schedule in-memory notification (only while page is open)
+    const timeout = when - now;
+    setTimeout(() => {
+      // show notification (request permission if needed)
+      if (window.Notification && Notification.permission === "granted") {
+        new Notification("Pharmashield: Time to take your medicine", { body: `Medicine reminder for ${pres.patientName}` });
+      } else if (window.Notification && Notification.permission !== "denied") {
+        Notification.requestPermission().then((p) => {
+          if (p === "granted") {
+            new Notification("Pharmashield: Time to take your medicine", { body: `Medicine reminder for ${pres.patientName}` });
+          }
+        });
+      } else {
+        alert(`Reminder: time to take medicine for ${pres.patientName}`);
+      }
+    }, timeout);
+  }
+
+  function handleScanQRCode() {
+    alert("This demo does not include camera QR scanning. Instead, create a QR and scan it with your phone's camera or Google Lens; the QR encodes a link like: ?view=<id> which opens the prescription in this app.");
+  }
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-white to-green-50 p-6">
+      <div className="max-w-4xl mx-auto bg-white shadow-lg rounded-2xl p-6">
+        <header className="flex items-center justify-between mb-6">
+          <h1 className="text-2xl font-bold text-green-800">Pharmashield</h1>
+          <nav className="space-x-2">
+            <button className="px-3 py-1 rounded-md bg-green-100" onClick={() => { setPanel('home'); setCurrentView(null); }}>Home</button>
+            <button className="px-3 py-1 rounded-md bg-white border" onClick={() => setPanel('doctor')}>Doctor</button>
+            <button className="px-3 py-1 rounded-md bg-white border" onClick={() => setPanel('pharmacist')}>Pharmacist</button>
+            <button className="px-3 py-1 rounded-md bg-white border" onClick={() => setPanel('patient')}>Patient</button>
+          </nav>
+        </header>
+
+        {panel === 'home' && (
+          <div>
+            <p className="mb-4">Choose a panel to start:</p>
+            <div className="grid grid-cols-3 gap-4">
+              <PanelCard title="Doctor" subtitle="Create & send prescriptions" onClick={() => setPanel('doctor')} />
+              <PanelCard title="Pharmacist" subtitle="Open by QR or ID" onClick={() => setPanel('pharmacist')} />
+              <PanelCard title="Patient" subtitle="Open prescription & set reminders" onClick={() => setPanel('patient')} />
+            </div>
+          </div>
+        )}
+
+        {panel === 'doctor' && (
+          <div>
+            <h2 className="text-lg font-semibold mb-2">Doctor — Create prescription</h2>
+            <form onSubmit={handleCreatePrescription} className="space-y-3 bg-green-50 p-4 rounded-lg">
+              <div className="grid grid-cols-2 gap-3">
+                <Input label="Patient Name" value={doctorForm.patientName} onChange={(v)=> setDoctorForm({...doctorForm, patientName: v})} />
+                <Input label="Patient Phone (include country code)" value={doctorForm.patientPhone} onChange={(v)=> setDoctorForm({...doctorForm, patientPhone: v})} />
+                <Input label="Age" value={doctorForm.age} onChange={(v)=> setDoctorForm({...doctorForm, age: v})} />
+                <Input label="Gender" value={doctorForm.gender} onChange={(v)=> setDoctorForm({...doctorForm, gender: v})} />
+                <Input label="Doctor Name" value={doctorForm.doctorName} onChange={(v)=> setDoctorForm({...doctorForm, doctorName: v})} />
+                <Input label="Contact (WhatsApp)" value={doctorForm.doctorContact} onChange={(v)=> setDoctorForm({...doctorForm, doctorContact: v})} />
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium mb-1">Diagnosis / Notes</label>
+                <textarea className="w-full p-2 border rounded" value={doctorForm.diagnosis} onChange={(e)=> setDoctorForm({...doctorForm, diagnosis: e.target.value})} />
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium mb-1">Medicines (one per line — format: Name | Dose | Frequency | Duration)</label>
+                <textarea className="w-full p-2 border rounded" value={doctorForm.medicinesText} onChange={(e)=> setDoctorForm({...doctorForm, medicinesText: e.target.value})} placeholder={`Paracetamol | 500mg | 1 tab | 5 days`} />
+              </div>
+
+              <div className="flex gap-2">
+                <button type="submit" className="px-4 py-2 bg-green-600 text-white rounded">Create & Save</button>
+                <button type="button" className="px-4 py-2 bg-white border rounded" onClick={async ()=>{
+                  // create without saving to history (quick preview)
+                  const temp = { ...doctorForm, id: uid(), createdAt: new Date().toISOString() };
+                  setCurrentView(temp);
+                  const generated = await generateQrForPrescription(temp.id);
+                  setViewPrescriptionId(temp.id);
+                  // We won't save to history
+                }}>Preview & Generate QR</button>
+              </div>
+
+              <hr />
+
+              <h3 className="font-semibold">History</h3>
+              <div className="max-h-48 overflow-auto mt-2">
+                {Object.keys(prescriptions).length === 0 && <p className="text-sm text-gray-500">No prescriptions yet.</p>}
+                {Object.values(prescriptions).slice().reverse().map((p)=> (
+                  <div key={p.id} className="p-2 border rounded mt-2 flex justify-between items-center">
+                    <div>
+                      <div className="font-semibold">{p.patientName} — {p.medicinesText?.split('\n')[0]}</div>
+                      <div className="text-xs">{new Date(p.createdAt).toLocaleString()}</div>
+                    </div>
+                    <div className="flex gap-2">
+                      <button className="px-2 py-1 bg-white border rounded" onClick={async ()=>{ setViewPrescriptionId(p.id); setCurrentView(p); await generateQrForPrescription(p.id); setPanel('doctor'); }}>Open</button>
+                      <button className="px-2 py-1 bg-white border rounded" onClick={()=>{ navigator.clipboard?.writeText(p.id); alert('Prescription ID copied'); }}>Copy ID</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </form>
+          </div>
+        )}
+
+        {panel === 'pharmacist' && (
+          <div>
+            <h2 className="text-lg font-semibold mb-2">Pharmacist — Open prescription</h2>
+            <div className="space-y-3">
+              <div>
+                <label className="block text-sm mb-1">Enter prescription ID</label>
+                <div className="flex gap-2">
+                  <input className="flex-1 p-2 border rounded" value={viewPrescriptionId} onChange={(e)=> setViewPrescriptionId(e.target.value)} />
+                  <button className="px-3 py-1 bg-green-600 text-white rounded" onClick={handleOpenViewById}>Open</button>
+                </div>
+              </div>
+
+              <div>
+                <button className="px-3 py-1 bg-white border rounded" onClick={handleScanQRCode}>Scan QR (info)</button>
+                <p className="text-xs text-gray-500 mt-2">(Use your phone camera/Google Lens to scan the QR generated by the doctor — it opens a link like <span className="font-mono">?view=&lt;id&gt;</span>)</p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {panel === 'patient' && (
+          <div>
+            <h2 className="text-lg font-semibold mb-2">Patient — Open & Reminders</h2>
+            <div className="space-y-3">
+              <div>
+                <label className="block text-sm mb-1">Enter prescription ID or paste the link you received</label>
+                <div className="flex gap-2">
+                  <input className="flex-1 p-2 border rounded" value={viewPrescriptionId} onChange={(e)=> setViewPrescriptionId(e.target.value)} placeholder="id or full link" />
+                  <button className="px-3 py-1 bg-green-600 text-white rounded" onClick={async ()=>{
+                    // if full link, extract ?view=
+                    let id = viewPrescriptionId;
+                    try {
+                      const url = new URL(viewPrescriptionId);
+                      id = new URLSearchParams(url.search).get('view') || id;
+                    } catch (e) {}
+                    setViewPrescriptionId(id);
+                    handleOpenViewById();
+                    setPanel('view');
+                  }}>Open</button>
+                </div>
+              </div>
+
+              <div>
+                <p className="text-sm text-gray-600">Reminders: select a date & time and click "Set Reminder" to save a local reminder (browser notification) and get an SMS link to open your phone messaging app.</p>
+              </div>
+
+            </div>
+          </div>
+        )}
+
+        {panel === 'view' && (
+          <div className="mt-4">
+            <h2 className="text-lg font-semibold">Prescription View</h2>
+            {!currentView && <p className="text-sm text-gray-500">Enter an ID and click Open to load.</p>}
+            {currentView && (
+              <div className="mt-3 grid grid-cols-2 gap-4 items-start">
+                <div className="p-4 border rounded bg-white">
+                  <div className="flex justify-between items-start">
+                    <div>
+                      <h3 className="font-bold text-lg">Dr. {currentView.doctorName}</h3>
+                      <div className="text-sm">Contact: {currentView.doctorContact}</div>
+                    </div>
+                    <div className="text-right text-xs">ID: {currentView.id}</div>
+                  </div>
+
+                  <hr className="my-2" />
+                  <div>
+                    <div className="font-semibold">Patient</div>
+                    <div>{currentView.patientName} — {currentView.age} — {currentView.gender}</div>
+                    <div className="text-xs">Phone: {currentView.patientPhone}</div>
+                  </div>
+
+                  <div className="mt-3">
+                    <div className="font-semibold">Diagnosis / Notes</div>
+                    <div className="whitespace-pre-line">{currentView.diagnosis}</div>
+                  </div>
+
+                  <div className="mt-3">
+                    <div className="font-semibold">Medicines</div>
+                    <div className="whitespace-pre-line">{currentView.medicinesText}</div>
+                  </div>
+
+                  <div className="mt-3 flex gap-2">
+                    <button className="px-3 py-1 bg-green-600 text-white rounded" onClick={handleSendWhatsApp}>Send QR/Link via WhatsApp</button>
+                    <button className="px-3 py-1 bg-white border rounded" onClick={async ()=>{ await generateQrForPrescription(currentView.id); }}>Regenerate QR</button>
+                  </div>
+
+                  <div className="mt-3">
+                    <label className="block text-sm mb-1">Set reminder (patient-only)</label>
+                    <div className="flex gap-2">
+                      <input type="datetime-local" id="remtime" className="p-2 border rounded" />
+                      <button className="px-3 py-1 bg-green-600 text-white rounded" onClick={()=>{
+                        const el = document.getElementById('remtime');
+                        if (!el) return;
+                        handleSetReminder(currentView, el.value);
+                      }}>Set Reminder</button>
+                      <a className="px-3 py-1 border rounded" href={`sms:${currentView.patientPhone}?body=${encodeURIComponent('Reminder: take your medicine for ' + currentView.patientName)}`}>Open SMS</a>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="p-4 border rounded bg-white flex flex-col items-center">
+                  <div className="mb-2">QR / Share</div>
+                  {qrDataUrl ? (
+                    <img src={qrDataUrl} alt="QR" className="w-56 h-56 p-2 bg-white rounded" />
+                  ) : (
+                    <div className="text-sm text-gray-500">No QR generated yet. Click "Regenerate QR".</div>
+                  )}
+
+                  <div className="mt-3 flex gap-2">
+                    <a className="px-3 py-1 border rounded" download={`pharmashield-${currentView.id}.png`} href={qrDataUrl}>Download QR</a>
+                    <button className="px-3 py-1 border rounded" onClick={() => { navigator.clipboard?.writeText(`${window.location.origin}${window.location.pathname}?view=${currentView.id}`); alert('Link copied'); }}>Copy link</button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+          </div>
+        )}
+
+      </div>
+
+      <footer className="max-w-4xl mx-auto text-center mt-4 text-xs text-gray-500">Pharmashield — demo app • Light green & white theme</footer>
+    </div>
+  );
+}
+
+function PanelCard({ title, subtitle, onClick }){
+  return (
+    <div className="p-4 border rounded-lg cursor-pointer hover:shadow" onClick={onClick}>
+      <div className="font-semibold text-green-800">{title}</div>
+      <div className="text-sm text-gray-600">{subtitle}</div>
+    </div>
+  );
+}
+
+function Input({ label, value, onChange }){
+  return (
+    <label className="block">
+      <div className="text-sm mb-1">{label}</div>
+      <input value={value} onChange={(e)=> onChange(e.target.value)} className="w-full p-2 border rounded" />
+    </label>
+  );
+}
+
+function initialDoctorForm(){
+  return {
+    patientName: "",
+    patientPhone: "",
+    age: "",
+    gender: "",
+    doctorName: "",
+    doctorContact: "",
+    diagnosis: "",
+    medicinesText: "",
+  };
+}
